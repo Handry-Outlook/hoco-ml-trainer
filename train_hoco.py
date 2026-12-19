@@ -1172,6 +1172,10 @@ UPDATE_BRIER_TOLERANCE = 1.002    # a daily update may be at most 0.2% worse on 
 UPDATE_LOGLOSS_TOLERANCE = 1.005  # ...and 0.5% on log-loss than the published model, on fresh runs
 HISTORY_KEEP = 180
 UPDATE_LOG_KEEP = 90
+# The tolerances above are for refreshing a model of the same kind. A simpler kind (e.g. calibration only)
+# may replace a richer live one (learned weights / weather context) only if it is clearly better on fresh runs.
+KIND_RANK = {"calibration": 0, "weights": 1, "context": 2}
+DOWNGRADE_MIN_BRIER_GAIN = 0.01   # at least 1% better on Brier, and no worse on log-loss
 
 
 def has_features_mask(rows):
@@ -1380,12 +1384,19 @@ def daily_update(ai_doc, rows, candidate, version, trained_at):
             entries.append({"bucket": b, "action": "kept", "reason": "not enough fresh verified runs to compare"})
             continue
         c, r = cmp["candidate"], cmp["reference"]
-        ok = c["brier"] <= r["brier"] * UPDATE_BRIER_TOLERANCE and c["logloss"] <= r["logloss"] * UPDATE_LOGLOSS_TOLERANCE
+        downgrade = live is not None and KIND_RANK.get(cand.get("kind"), 0) < KIND_RANK.get(live.get("kind"), 0)
+        if downgrade:
+            ok = c["brier"] <= r["brier"] * (1 - DOWNGRADE_MIN_BRIER_GAIN) and c["logloss"] <= r["logloss"]
+            reason = (f"replaced {live.get('kind')} with {cand.get('kind')}: clearly better on fresh runs" if ok else
+                      f"kept {live.get('kind')}: a {cand.get('kind')}-only model must be clearly better to replace it")
+        else:
+            ok = c["brier"] <= r["brier"] * UPDATE_BRIER_TOLERANCE and c["logloss"] <= r["logloss"] * UPDATE_LOGLOSS_TOLERANCE
+            reason = "no worse than live model on fresh runs" if ok else "would have been worse than live model"
         if ok:
             model[b] = {**cand, "comparison": {"vsLive": c, "live": r}}
             changed = True
-        entries.append({"bucket": b, "action": "updated" if ok else "kept",
-                        "reason": "no worse than live model on fresh runs" if ok else "would have been worse than live model",
+        entries.append({"bucket": b, "action": "updated" if ok else "kept", "reason": reason,
+                        "candidateKind": cand.get("kind"), "liveKind": (live or {}).get("kind"),
                         "candidateBrier": c["brier"], "liveBrier": r["brier"]})
     log = (ai_doc.get("updateLog") or []) + [{"at": trained_at, "version": version, "changed": changed, "entries": entries}]
     return model, changed, log[-UPDATE_LOG_KEEP:]
@@ -1534,7 +1545,7 @@ def main():
             "stage1": "isotonic calibration of the hand-weighted ensemble",
             "stage2": "non-negative L2 logistic regression on per-model thunderstorm fields",
             "gate": "held-out latest 25% of runs; never worse on Brier or log-loss, and Brier -1% or log-loss -5%",
-            "dailyUpdate": "after publish, a day's model is replaced only if no worse than the live model on fresh runs",
+            "dailyUpdate": "after publish, a day's model is replaced only if no worse than the live model on fresh runs; a simpler kind (e.g. calibration only) must be clearly better (1%+ Brier) to replace a richer one",
             "gridKm": 9,
         },
     }
