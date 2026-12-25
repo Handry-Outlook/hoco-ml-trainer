@@ -44,8 +44,10 @@ from scipy.optimize import minimize
 import hoco_ml
 import hoco_context
 
-# Daily archives (copied from the Met Office feed once a day) + the live Met Office feed,
-# which holds roughly the last 48 h and so covers the gap since the last archive copy.
+# Archive (copied from the Met Office feed twice a day, one small file per month, listed in index.json) + the live
+# Met Office feed, which holds roughly the last 48 h and so covers the gap since the last archive copy.
+LIGHTNING_ARCHIVE = "https://raw.githubusercontent.com/Handry-Outlook/lightning_data/main/strikes/"
+# The old big files: only used when the archive cannot be read completely.
 LIGHTNING_URLS = [
     "https://raw.githubusercontent.com/HandryOutlook/lightning_data_new/refs/heads/main/lightning_data.json",
     "https://raw.githubusercontent.com/HandryOutlook/lightning_data_new/refs/heads/main/lightning_data_2025_autumn.json",
@@ -184,6 +186,26 @@ def _get_json(url, timeout=120):
     return res.json()
 
 
+def fetch_archive_strikes():
+    """Every monthly file of the archive. All or nothing: a missing month would teach the model that it had no lightning."""
+    raw = []
+    files = _get_json(LIGHTNING_ARCHIVE + "index.json")["files"]
+    for f in files:
+        for attempt in range(3):
+            try:
+                arr = extract_strike_list(_get_json(LIGHTNING_ARCHIVE + f["file"]))
+                break
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(5 * (attempt + 1))
+        if len(arr) < f["strikes"]:
+            raise RuntimeError(f"{f['file']} has {len(arr)} strikes, expected {f['strikes']}")
+        raw.extend(arr)
+    print(f"[LIGHTNING] {len(raw)} from the archive ({len(files)} files)")
+    return raw
+
+
 def fetch_metoffice_strikes():
     """Live Met Office feed + every extra page listed in `chunks` (busy periods are split)."""
     base = _get_json(METOFFICE_LIGHTNING_URL, timeout=60)
@@ -219,14 +241,19 @@ def strike_key(s):
 
 def load_strikes():
     raw, sources = [], 0
-    for url in LIGHTNING_URLS:
-        try:
-            arr = extract_strike_list(_get_json(url))
-            raw.extend(arr)
-            sources += 1
-            print(f"[LIGHTNING] {len(arr)} from {url.rsplit('/', 1)[-1]}")
-        except Exception as e:
-            print(f"[LIGHTNING] Failed {url}: {e}")
+    try:
+        raw = fetch_archive_strikes()
+        sources = 1
+    except Exception as e:
+        print(f"[LIGHTNING] Archive not readable ({e}); using the old files.")
+        for url in LIGHTNING_URLS:
+            try:
+                arr = extract_strike_list(_get_json(url))
+                raw.extend(arr)
+                sources += 1
+                print(f"[LIGHTNING] {len(arr)} from {url.rsplit('/', 1)[-1]}")
+            except Exception as e:
+                print(f"[LIGHTNING] Failed {url}: {e}")
     try:
         raw.extend(fetch_metoffice_strikes())
         sources += 1
